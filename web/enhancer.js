@@ -521,6 +521,21 @@
     return Math.max(0, (sumSq / count) - mean * mean);
   }
 
+  function computeLumaHist(imgData, bins = 48) {
+    const { data } = imgData;
+    const hist = new Float32Array(bins);
+    const scale = bins / 256;
+    for (let i = 0; i < data.length; i += 4) {
+      const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      const b = Math.min(bins - 1, Math.floor(y * scale));
+      hist[b] += 1;
+    }
+    let max = 1;
+    for (let i = 0; i < bins; i++) if (hist[i] > max) max = hist[i];
+    for (let i = 0; i < bins; i++) hist[i] /= max;
+    return hist;
+  }
+
   function cropAndUpscale(sourceCanvas, p, maxDim = 960) {
     const sw = sourceCanvas.width, sh = sourceCanvas.height;
     const x0 = Math.floor(sw * p.xr[0] / 100);
@@ -655,7 +670,7 @@
   }
 
   // =========================================================================
-  // 3. UI CONTROLLER
+  // 3. PRESETS & UI CONTROLLER
   // =========================================================================
 
   const DEFAULTS = {
@@ -666,10 +681,34 @@
     sharpen: 0.5, radius: 1.5,
   };
 
+  const PRESETS = {
+    motion_plate: {
+      upscale: 2, denoise: 2.5, auto_gamma: true, gamma: 1.0, brightness: 0, contrast: 1.05,
+      deblur: "Richardson-Lucy", blur_type: "Motion", blur_size: 11.0, angle: 12, iters: 18, balance: 0.05,
+      clahe: 2.0, sharpen: 0.5, radius: 1.5,
+    },
+    night_cctv: {
+      upscale: 2, denoise: 7.5, auto_gamma: true, gamma: 1.0, brightness: 8, contrast: 1.25,
+      deblur: "Wiener", blur_type: "Gaussian", blur_size: 6.0, angle: 0, iters: 12, balance: 0.06,
+      clahe: 4.0, sharpen: 0.4, radius: 1.4,
+    },
+    defocus: {
+      upscale: 2, denoise: 2.0, auto_gamma: true, gamma: 1.0, brightness: 0, contrast: 1.1,
+      deblur: "Richardson-Lucy", blur_type: "Disk (defocus)", blur_size: 10.0, angle: 0, iters: 20, balance: 0.05,
+      clahe: 2.0, sharpen: 0.6, radius: 1.6,
+    },
+    crisp_text: {
+      upscale: 3, denoise: 1.5, auto_gamma: true, gamma: 1.0, brightness: 0, contrast: 1.2,
+      deblur: "Richardson-Lucy", blur_type: "Gaussian", blur_size: 5.0, angle: 0, iters: 14, balance: 0.05,
+      clahe: 3.0, sharpen: 0.9, radius: 1.2,
+    },
+  };
+
   const DEMO_PRESET = {
     ...DEFAULTS,
-    xr: [26, 74], yr: [36, 72], upscale: 2, denoise: 2.5,
-    blur_size: 11.0, angle: 12, iters: 18, contrast: 1.05,
+    ...PRESETS.motion_plate,
+    xr: [26, 74],
+    yr: [36, 72],
   };
 
   const state = {
@@ -677,14 +716,21 @@
     filename: "demo_motion_plate.png",
     upscale: 2,
     activeView: "tripanel",
+    activePreset: "motion_plate",
+    loupeOn: false,
     dragCrop: null,
+    dragCompass: false,
     toastTimer: null,
+    dragDepth: 0,
   };
 
   const $ = (id) => document.getElementById(id);
   const els = {
+    globalDrop: $("global-drop-overlay"),
     controlsPanel: $("controls-panel"),
+    presetGrid: $("preset-grid"),
     btnToggleControls: $("btn-toggle-controls"),
+    btnLoupe: $("btn-loupe"),
     btnDemo: $("btn-demo"),
     btnDownload: $("btn-download"),
     btnEnhance: $("btn-enhance"),
@@ -692,7 +738,6 @@
     btnResetCrop: $("btn-reset-crop"),
     btnRunSweep: $("btn-run-sweep"),
     fileInput: $("file-input"),
-    dropTarget: $("drop-target"),
     busyOverlay: $("busy-overlay"),
     busyText: $("busy-text"),
     toast: $("toast"),
@@ -700,6 +745,7 @@
     metaDims: $("meta-dims"),
     metaBaseSharp: $("meta-base-sharp"),
     metaEnhSharp: $("meta-enh-sharp"),
+    metaGainPill: $("meta-gain-pill"),
     metaTime: $("meta-time"),
     origDims: $("orig-dims"),
     panelBaseSharp: $("panel-base-sharp"),
@@ -708,15 +754,30 @@
     baseCanvas: $("baseline-canvas"),
     enhCanvas: $("enhanced-canvas"),
     psfCanvas: $("psf-canvas"),
+    compassCanvas: $("compass-canvas"),
+    compassCell: $("compass-cell"),
+    compassDeg: $("compass-deg"),
+    histCanvas: $("hist-canvas"),
+    loupeLens: $("loupe-lens"),
+    loupeCanvas: $("loupe-canvas"),
     cmpBaseline: $("cmp-baseline"),
     cmpEnhanced: $("cmp-enhanced"),
     cmpClip: $("cmp-clip"),
     cmpDivider: $("cmp-divider"),
     cmpStage: $("compare-stage"),
     comparePct: $("compare-pct"),
+    // LEDs
+    ledCrop: $("led-crop"),
+    ledTone: $("led-tone"),
+    ledDeblur: $("led-deblur"),
+    ledFinish: $("led-finish"),
+    deblurBadge: $("deblur-badge"),
+    // Controls
     xrMin: $("xr-min"), xrMax: $("xr-max"),
     yrMin: $("yr-min"), yrMax: $("yr-max"),
     upscaleGroup: $("upscale-group"),
+    deblurMethodGroup: $("deblur-method-group"),
+    blurTypeGroup: $("blur-type-group"),
     denoise: $("denoise"), autoGamma: $("auto-gamma"), gamma: $("gamma"),
     brightness: $("brightness"), contrast: $("contrast"),
     deblur: $("deblur"), deblurFields: $("deblur-fields"),
@@ -745,14 +806,29 @@
     els.toast.textContent = msg;
     els.toast.classList.remove("hidden");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 3600);
+    state.toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 3400);
   }
 
-  function setBusy(on, label = "Enhancing image…") {
+  function setBusy(on, label = "Processing 2D FFT…") {
     els.busyText.textContent = label;
     els.busyOverlay.classList.toggle("hidden", !on);
     els.btnEnhance.disabled = on || !state.sourceCanvas;
     els.btnRunSweep.disabled = on || !state.sourceCanvas;
+  }
+
+  function updateSliderFills() {
+    document.querySelectorAll(".slider").forEach((el) => {
+      const min = Number(el.min), max = Number(el.max), val = Number(el.value);
+      const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+      el.style.setProperty("--fill", `${pct.toFixed(1)}%`);
+    });
+  }
+
+  function markPresetChip(name) {
+    state.activePreset = name;
+    els.presetGrid.querySelectorAll(".preset-chip").forEach((c) => {
+      c.classList.toggle("active", c.dataset.preset === name);
+    });
   }
 
   function getParams() {
@@ -779,9 +855,11 @@
     };
   }
 
-  function applyParams(p) {
-    els.xrMin.value = p.xr[0]; els.xrMax.value = p.xr[1];
-    els.yrMin.value = p.yr[0]; els.yrMax.value = p.yr[1];
+  function applyParams(p, keepCrop = false) {
+    if (!keepCrop && p.xr && p.yr) {
+      els.xrMin.value = p.xr[0]; els.xrMax.value = p.xr[1];
+      els.yrMin.value = p.yr[0]; els.yrMax.value = p.yr[1];
+    }
     state.upscale = p.upscale;
     els.upscaleGroup.querySelectorAll(".seg-btn").forEach((b) => {
       b.classList.toggle("active", Number(b.dataset.upscale) === state.upscale);
@@ -800,53 +878,180 @@
     els.balance.value = p.balance;
     els.sharpen.value = p.sharpen;
     els.radius.value = p.radius;
+
+    els.deblurMethodGroup.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.deblur === p.deblur);
+    });
+    els.blurTypeGroup.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.psf === p.blur_type);
+    });
     syncControlUI();
   }
 
+  // Inferno-like ember palette for real PSF heatmap visualization
+  function infernoColor(t) {
+    const v = Math.max(0, Math.min(1, t));
+    const r = Math.min(255, Math.round(v < 0.5 ? v * 2 * 220 : 220 + (v - 0.5) * 2 * 35));
+    const g = Math.min(255, Math.round(v < 0.3 ? 12 : (v - 0.3) / 0.7 * 235));
+    const b = Math.min(255, Math.round(v < 0.4 ? 22 + v * 120 : v < 0.8 ? 70 - (v - 0.4) * 140 : (v - 0.8) * 5 * 220));
+    return [r, g, b];
+  }
+
   function drawPsfPreview() {
-    const ctx = els.psfCanvas.getContext("2d");
-    const w = els.psfCanvas.width, h = els.psfCanvas.height;
-    ctx.fillStyle = "#0a0b0d";
+    const c = els.psfCanvas;
+    const ctx = c.getContext("2d");
+    const w = c.width, h = c.height;
+    ctx.fillStyle = "#07080a";
     ctx.fillRect(0, 0, w, h);
 
-    ctx.strokeStyle = "rgba(255,255,255,0.09)";
+    const p = {
+      blur_type: els.blurType.value,
+      blur_size: Math.min(22, Number(els.blurSize.value)),
+      angle: Number(els.angle.value),
+      upscale: 1,
+    };
+    const psfObj = makePsf(p);
+    const { data: k, size } = psfObj;
+    let maxVal = 0;
+    for (let i = 0; i < k.length; i++) if (k[i] > maxVal) maxVal = k[i];
+
+    const off = document.createElement("canvas");
+    off.width = size;
+    off.height = size;
+    const octx = off.getContext("2d");
+    const img = octx.createImageData(size, size);
+    for (let i = 0; i < k.length; i++) {
+      const norm = maxVal > 0 ? Math.pow(k[i] / maxVal, 0.75) : 0;
+      const [r, g, b] = norm > 0.01 ? infernoColor(norm) : [7, 8, 10];
+      const pi = i * 4;
+      img.data[pi] = r; img.data[pi + 1] = g; img.data[pi + 2] = b; img.data[pi + 3] = 255;
+    }
+    octx.putImageData(img, 0, 0);
+
+    // Subtle optical axis crosshairs
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(w / 2, 0); ctx.lineTo(w / 2, h);
     ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
     ctx.stroke();
 
-    const type = els.blurType.value;
-    const size = Number(els.blurSize.value);
-    const angle = Number(els.angle.value) * (Math.PI / 180);
-    const cx = w / 2, cy = h / 2;
-    const maxR = w * 0.4;
-    const norm = Math.min(1, size / 40);
+    const pad = 12;
+    const drawSize = w - pad * 2;
+    ctx.imageSmoothingEnabled = p.blur_type !== "Motion";
+    ctx.drawImage(off, pad, pad, drawSize, drawSize);
+  }
 
-    if (type === "Motion") {
-      const half = Math.max(4, norm * maxR);
-      const dx = Math.cos(angle) * half;
-      const dy = -Math.sin(angle) * half;
-      ctx.strokeStyle = "#f2a944";
-      ctx.lineWidth = 2.5;
-      ctx.lineCap = "round";
+  function drawCompass() {
+    const c = els.compassCanvas;
+    const ctx = c.getContext("2d");
+    const w = c.width, h = c.height;
+    const cx = w / 2, cy = h / 2, R = w * 0.41;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#07080a";
+    ctx.fillRect(0, 0, w, h);
+
+    // Outer calibrated ring
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Degree tick marks every 15 deg
+    for (let deg = 0; deg < 360; deg += 15) {
+      const rad = deg * Math.PI / 180;
+      const major = deg % 45 === 0;
+      const r0 = R - (major ? 6 : 3);
+      ctx.strokeStyle = major ? "rgba(255, 255, 255, 0.34)" : "rgba(255, 255, 255, 0.12)";
+      ctx.lineWidth = major ? 1.25 : 1;
       ctx.beginPath();
-      ctx.moveTo(cx - dx, cy - dy);
-      ctx.lineTo(cx + dx, cy + dy);
+      ctx.moveTo(cx + Math.cos(rad) * r0, cy - Math.sin(rad) * r0);
+      ctx.lineTo(cx + Math.cos(rad) * R, cy - Math.sin(rad) * R);
       ctx.stroke();
-    } else if (type === "Gaussian") {
-      const r = Math.max(5, norm * maxR);
-      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-      grad.addColorStop(0, "rgba(242, 169, 68, 1)");
-      grad.addColorStop(0.55, "rgba(217, 110, 43, 0.5)");
-      grad.addColorStop(1, "rgba(217, 110, 43, 0)");
-      ctx.fillStyle = grad;
-      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
-    } else {
-      const r = Math.max(4, norm * maxR * 0.9);
-      ctx.fillStyle = "rgba(242, 169, 68, 0.85)";
-      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
     }
+
+    // Active motion blur streak vector
+    const angleDeg = Number(els.angle.value);
+    const rad = angleDeg * Math.PI / 180;
+    const len = R - 8;
+    const dx = Math.cos(rad) * len;
+    const dy = -Math.sin(rad) * len;
+
+    // Soft glow line
+    ctx.strokeStyle = "rgba(255, 90, 31, 0.25)";
+    ctx.lineWidth = 6;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(cx - dx, cy - dy);
+    ctx.lineTo(cx + dx, cy + dy);
+    ctx.stroke();
+
+    // Crisp signal-orange vector
+    ctx.strokeStyle = "#ff6830";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(cx - dx, cy - dy);
+    ctx.lineTo(cx + dx, cy + dy);
+    ctx.stroke();
+
+    // End handle dots
+    ctx.fillStyle = "#ff7846";
+    ctx.beginPath();
+    ctx.arc(cx + dx, cy + dy, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Center hub
+    ctx.fillStyle = "#f2f0eb";
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    els.compassDeg.textContent = `${angleDeg}°`;
+  }
+
+  function drawHistogram(baseData, enhData) {
+    const c = els.histCanvas;
+    const ctx = c.getContext("2d");
+    const w = c.width, h = c.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const bins = 48;
+    const bHist = computeLumaHist(baseData, bins);
+    const eHist = computeLumaHist(enhData, bins);
+    const step = w / (bins - 1);
+
+    // Baseline fill (soft slate)
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    for (let i = 0; i < bins; i++) {
+      ctx.lineTo(i * step, h - bHist[i] * (h - 4));
+    }
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(152, 160, 174, 0.22)";
+    ctx.fill();
+
+    // Enhanced fill & phosphor mint curve
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    for (let i = 0; i < bins; i++) {
+      ctx.lineTo(i * step, h - eHist[i] * (h - 4));
+    }
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(45, 212, 168, 0.2)";
+    ctx.fill();
+
+    ctx.beginPath();
+    for (let i = 0; i < bins; i++) {
+      const x = i * step, y = h - eHist[i] * (h - 4);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "#2dd4a8";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
   }
 
   function drawOriginalOverlay() {
@@ -859,20 +1064,61 @@
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(src, 0, 0);
 
-    const x0 = (Number(els.xrMin.value) / 100) * w;
-    const x1 = (Number(els.xrMax.value) / 100) * w;
-    const y0 = (Number(els.yrMin.value) / 100) * h;
-    const y1 = (Number(els.yrMax.value) / 100) * h;
+    const x0 = Math.round((Number(els.xrMin.value) / 100) * w);
+    const x1 = Math.round((Number(els.xrMax.value) / 100) * w);
+    const y0 = Math.round((Number(els.yrMin.value) / 100) * h);
+    const y1 = Math.round((Number(els.yrMax.value) / 100) * h);
+    const rw = Math.max(2, x1 - x0);
+    const rh = Math.max(2, y1 - y0);
 
-    ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
+    // Dim outside region
+    ctx.fillStyle = "rgba(6, 7, 9, 0.54)";
     ctx.fillRect(0, 0, w, y0);
     ctx.fillRect(0, y1, w, h - y1);
-    ctx.fillRect(0, y0, x0, y1 - y0);
-    ctx.fillRect(x1, y0, w - x1, y1 - y0);
+    ctx.fillRect(0, y0, x0, rh);
+    ctx.fillRect(x1, y0, w - x1, rh);
 
-    ctx.strokeStyle = "#e05252";
-    ctx.lineWidth = Math.max(2, Math.round(Math.max(w, h) / 260));
-    ctx.strokeRect(x0, y0, Math.max(2, x1 - x0), Math.max(2, y1 - y0));
+    // Fine optical bounding hairline
+    const scale = Math.max(1, Math.max(w, h) / 480);
+    ctx.strokeStyle = "rgba(255, 90, 31, 0.55)";
+    ctx.lineWidth = Math.max(1, scale);
+    ctx.setLineDash([4 * scale, 4 * scale]);
+    ctx.strokeRect(x0, y0, rw, rh);
+    ctx.setLineDash([]);
+
+    // Precision L-bracket viewfinder corners
+    const cl = Math.min(18 * scale, rw * 0.25, rh * 0.25);
+    ctx.strokeStyle = "#ff6830";
+    ctx.lineWidth = Math.max(2.2, 2.5 * scale);
+    ctx.lineCap = "square";
+    ctx.beginPath();
+    // TL
+    ctx.moveTo(x0, y0 + cl); ctx.lineTo(x0, y0); ctx.lineTo(x0 + cl, y0);
+    // TR
+    ctx.moveTo(x1 - cl, y0); ctx.lineTo(x1, y0); ctx.lineTo(x1, y0 + cl);
+    // BL
+    ctx.moveTo(x0, y1 - cl); ctx.lineTo(x0, y1); ctx.lineTo(x0 + cl, y1);
+    // BR
+    ctx.moveTo(x1 - cl, y1); ctx.lineTo(x1, y1); ctx.lineTo(x1, y1 - cl);
+    ctx.stroke();
+
+    // Floating ROI dimension badge
+    const label = `${rw}×${rh} px`;
+    const fontSize = Math.max(11, Math.round(11 * scale));
+    ctx.font = `600 ${fontSize}px "JetBrains Mono", monospace`;
+    const tw = ctx.measureText(label).width;
+    const padX = 6 * scale, padY = 3 * scale;
+    const boxW = tw + padX * 2, boxH = fontSize + padY * 2;
+    const bx = Math.min(w - boxW - 4, Math.max(4, x0));
+    const by = y0 > boxH + 6 ? y0 - boxH - 4 : y0 + 6;
+    ctx.fillStyle = "rgba(10, 11, 13, 0.84)";
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = "rgba(255, 90, 31, 0.7)";
+    ctx.lineWidth = Math.max(1, scale * 0.8);
+    ctx.strokeRect(bx, by, boxW, boxH);
+    ctx.fillStyle = "#f2f0eb";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, bx + padX, by + boxH / 2 + 0.5);
   }
 
   function syncControlUI() {
@@ -886,24 +1132,35 @@
     els.valUpscale.textContent = `${state.upscale}×`;
     els.valDenoise.textContent = Number(els.denoise.value).toFixed(1);
     els.gamma.disabled = els.autoGamma.checked;
-    els.valGamma.textContent = els.autoGamma.checked ? "Auto" : Number(els.gamma.value).toFixed(2);
+    els.valGamma.textContent = els.autoGamma.checked ? "AUTO" : Number(els.gamma.value).toFixed(2);
     els.valBrightness.textContent = Number(els.brightness.value) > 0 ? `+${els.brightness.value}` : `${els.brightness.value}`;
     els.valContrast.textContent = Number(els.contrast.value).toFixed(2);
-    els.valBlurSize.textContent = Number(els.blurSize.value).toFixed(1);
+    els.valBlurSize.textContent = `${Number(els.blurSize.value).toFixed(1)} px`;
     els.valAngle.textContent = `${els.angle.value}°`;
     els.valIters.textContent = `${els.iters.value}`;
     els.valBalance.textContent = Number(els.balance.value).toFixed(3);
     els.valClahe.textContent = Number(els.clahe.value).toFixed(1);
     els.valSharpen.textContent = Number(els.sharpen.value).toFixed(1);
-    els.valRadius.textContent = Number(els.radius.value).toFixed(1);
+    els.valRadius.textContent = `${Number(els.radius.value).toFixed(1)} px`;
 
     const m = els.deblur.value;
+    const isMotion = els.blurType.value === "Motion";
     els.deblurFields.classList.toggle("hidden", m === "None");
     els.itersWrap.classList.toggle("hidden", m !== "Richardson-Lucy");
     els.balanceWrap.classList.toggle("hidden", m !== "Wiener");
-    els.angleWrap.classList.toggle("hidden", els.blurType.value !== "Motion");
+    els.angleWrap.classList.toggle("hidden", !isMotion);
+    els.compassCell.classList.toggle("dimmed", !isMotion);
+    els.deblurBadge.textContent = m === "None" ? "BYPASS" : "2D FFT";
 
+    // Live hardware LEDs
+    els.ledCrop.classList.toggle("active", x0 > 0 || x1 < 100 || y0 > 0 || y1 < 100 || state.upscale > 1);
+    els.ledTone.classList.toggle("active", Number(els.denoise.value) > 0 || els.autoGamma.checked || Number(els.gamma.value) !== 1 || Number(els.brightness.value) !== 0 || Number(els.contrast.value) !== 1);
+    els.ledDeblur.classList.toggle("active", m !== "None");
+    els.ledFinish.classList.toggle("active", Number(els.clahe.value) > 0 || Number(els.sharpen.value) > 0);
+
+    updateSliderFills();
     drawPsfPreview();
+    drawCompass();
     drawOriginalOverlay();
   }
 
@@ -915,11 +1172,12 @@
     Object.entries(els.views).forEach(([k, el]) => {
       el.classList.toggle("hidden", k !== viewName);
     });
+    if (viewName !== "tripanel") els.loupeLens.classList.add("hidden");
   }
 
   function executeEnhance() {
     if (!state.sourceCanvas) return;
-    setBusy(true, "Running forensic enhancement pipeline…");
+    setBusy(true, "Processing 2D FFT pipeline…");
     requestAnimationFrame(() => setTimeout(() => {
       try {
         const t0 = performance.now();
@@ -940,25 +1198,28 @@
 
         const bSharp = computeSharpness(baseData);
         const eSharp = computeSharpness(enhData);
-        const ratio = bSharp > 0 ? (eSharp / bSharp).toFixed(2) : "—";
+        const ratio = bSharp > 0 ? (eSharp / bSharp) : 1;
 
         els.metaDims.textContent = `${enhData.width} × ${enhData.height} px`;
         els.metaBaseSharp.textContent = bSharp.toFixed(0);
-        els.metaEnhSharp.textContent = `${eSharp.toFixed(0)} (${ratio}×)`;
+        els.metaEnhSharp.textContent = eSharp.toFixed(0);
+        els.metaGainPill.textContent = `${ratio.toFixed(2)}×`;
         els.metaTime.textContent = `${elapsed.toFixed(0)} ms`;
-        els.panelBaseSharp.textContent = `sharpness=${bSharp.toFixed(0)}`;
-        els.panelEnhSharp.textContent = `sharpness=${eSharp.toFixed(0)}`;
+        els.panelBaseSharp.textContent = `LAP ${bSharp.toFixed(0)}`;
+        els.panelEnhSharp.textContent = `LAP ${eSharp.toFixed(0)}`;
         els.btnDownload.disabled = false;
 
+        drawHistogram(baseData, enhData);
+
         if (capped) {
-          showToast("Preview capped to 960px max edge for speed. Drag a tighter crop box for full-detail zoom.");
+          showToast("Preview capped to 960px max edge for smooth speed. Drag a tighter ROI for full-detail zoom.");
         }
       } catch (err) {
         showToast("Enhancement error: " + err.message);
       } finally {
         setBusy(false);
       }
-    }, 20));
+    }, 18));
   }
 
   function executeSweep() {
@@ -971,7 +1232,7 @@
     const angles = parseNums(els.sweepAngles.value, [0, 12, 45, 90]);
     const iters = Math.max(1, Math.min(40, Number(els.sweepIters.value) || 12));
 
-    setBusy(true, `Running ${lengths.length * angles.length}-tile motion parameter sweep…`);
+    setBusy(true, `Sweeping ${lengths.length * angles.length} PSF candidates…`);
     requestAnimationFrame(() => setTimeout(() => {
       try {
         const t0 = performance.now();
@@ -981,59 +1242,70 @@
         const denoised = sweepP.denoise > 0 ? denoiseRgba(cropped, sweepP.denoise) : cropped;
         const base = toneAdjustRgba(denoised, sweepP);
 
-        els.sweepGrid.innerHTML = "";
-        els.sweepGrid.style.gridTemplateColumns = `repeat(${Math.min(lengths.length, 5)}, minmax(180px, 1fr))`;
-
+        const items = [];
+        let bestSharp = -1;
         angles.forEach((angle) => {
           lengths.forEach((len) => {
             const psf = motionPsf(len * effScale, angle);
             const res = deblurRgba(base, psf, "Richardson-Lucy", iters, 0.05);
             const sharp = computeSharpness(res);
+            if (sharp > bestSharp) bestSharp = sharp;
             const tileCanvas = document.createElement("canvas");
             tileCanvas.width = res.width;
             tileCanvas.height = res.height;
             tileCanvas.getContext("2d").putImageData(res, 0, 0);
-
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "sweep-tile";
-            btn.innerHTML = `
-              <img src="${tileCanvas.toDataURL("image/png")}" alt="angle ${angle} length ${len}" />
-              <div class="sweep-tile-meta">
-                <span>angle=${angle}° len=${len}</span>
-                <span class="accent-teal">${sharp.toFixed(0)}</span>
-              </div>
-            `;
-            btn.addEventListener("click", () => {
-              els.deblur.value = "Richardson-Lucy";
-              els.blurType.value = "Motion";
-              els.blurSize.value = len;
-              els.angle.value = angle;
-              els.iters.value = iters;
-              syncControlUI();
-              setView("tripanel");
-              executeEnhance();
-              showToast(`Applied angle=${angle}°, blur size=${len} px`);
-            });
-            els.sweepGrid.appendChild(btn);
+            items.push({ angle, len, sharp, url: tileCanvas.toDataURL("image/png") });
           });
         });
-        showToast(`Sweep finished in ${(performance.now() - t0).toFixed(0)} ms. Click any tile to apply.`);
+
+        els.sweepGrid.innerHTML = "";
+        els.sweepGrid.style.gridTemplateColumns = `repeat(${Math.min(lengths.length, 5)}, minmax(185px, 1fr))`;
+
+        items.forEach((item) => {
+          const isBest = item.sharp === bestSharp;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = isBest ? "sweep-tile best-tile" : "sweep-tile";
+          btn.innerHTML = `
+            <img src="${item.url}" alt="angle ${item.angle} length ${item.len}" />
+            <div class="sweep-tile-meta">
+              <span>${item.angle}° &middot; ${item.len}px</span>
+              <span class="mint">${isBest ? "★ " : ""}${item.sharp.toFixed(0)}</span>
+            </div>
+          `;
+          btn.addEventListener("click", () => {
+            els.deblur.value = "Richardson-Lucy";
+            els.blurType.value = "Motion";
+            els.blurSize.value = item.len;
+            els.angle.value = item.angle;
+            els.iters.value = iters;
+            els.deblurMethodGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.deblur === "Richardson-Lucy"));
+            els.blurTypeGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.psf === "Motion"));
+            markPresetChip(null);
+            syncControlUI();
+            setView("tripanel");
+            executeEnhance();
+            showToast(`Locked vector ${item.angle}°, length ${item.len} px`);
+          });
+          els.sweepGrid.appendChild(btn);
+        });
+        showToast(`Matrix completed in ${(performance.now() - t0).toFixed(0)} ms. Click any candidate to apply.`);
       } catch (err) {
         showToast("Sweep error: " + err.message);
       } finally {
         setBusy(false);
       }
-    }, 20));
+    }, 18));
   }
 
-  function loadSourceCanvas(canvas, filename, preset = null) {
+  function loadSourceCanvas(canvas, filename, preset = null, presetName = null) {
     state.sourceCanvas = canvas;
     state.filename = filename;
     els.metaFile.textContent = filename;
-    els.origDims.textContent = `${canvas.width} × ${canvas.height} px`;
+    els.origDims.textContent = `${canvas.width} × ${canvas.height}`;
     if (preset) {
-      applyParams(preset);
+      applyParams(preset, false);
+      markPresetChip(presetName);
     } else {
       els.xrMin.value = 0; els.xrMax.value = 100;
       els.yrMin.value = 0; els.yrMax.value = 100;
@@ -1058,12 +1330,40 @@
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
-      showToast("Could not read that file as an image.");
+      showToast("Could not decode that file as an image.");
     };
     img.src = url;
   }
 
-  // Interactive drag-to-crop on Original canvas
+  // Interactive Angle Compass Dragging
+  function updateCompassFromPointer(e) {
+    const r = els.compassCanvas.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const dx = e.clientX - cx;
+    const dy = -(e.clientY - cy); // math Y-up
+    let deg = Math.round(Math.atan2(dy, dx) * 180 / Math.PI);
+    deg = ((deg % 180) + 180) % 180;
+    els.angle.value = deg;
+    markPresetChip(null);
+    syncControlUI();
+  }
+
+  els.compassCanvas.addEventListener("pointerdown", (e) => {
+    state.dragCompass = true;
+    els.compassCanvas.setPointerCapture(e.pointerId);
+    updateCompassFromPointer(e);
+  });
+  els.compassCanvas.addEventListener("pointermove", (e) => {
+    if (state.dragCompass) updateCompassFromPointer(e);
+  });
+  els.compassCanvas.addEventListener("pointerup", () => {
+    if (!state.dragCompass) return;
+    state.dragCompass = false;
+    executeEnhance();
+  });
+
+  // Interactive Drag-to-Crop on Original Canvas
   function ptrToPct(e) {
     const r = els.origCanvas.getBoundingClientRect();
     return {
@@ -1094,7 +1394,62 @@
     executeEnhance();
   });
 
-  // Split compare drag
+  // Floating 2.5x Optical Inspection Loupe
+  function renderLoupe(targetCanvas, e) {
+    if (!state.loupeOn || !targetCanvas.width) {
+      els.loupeLens.classList.add("hidden");
+      return;
+    }
+    const rect = targetCanvas.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+      els.loupeLens.classList.add("hidden");
+      return;
+    }
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    const sx = nx * targetCanvas.width;
+    const sy = ny * targetCanvas.height;
+
+    const lensW = els.loupeCanvas.width;
+    const zoom = 2.5;
+    const sampleW = lensW / zoom;
+    const lctx = els.loupeCanvas.getContext("2d");
+    lctx.fillStyle = "#060708";
+    lctx.fillRect(0, 0, lensW, lensW);
+    lctx.imageSmoothingEnabled = false;
+    lctx.drawImage(
+      targetCanvas,
+      sx - sampleW / 2, sy - sampleW / 2, sampleW, sampleW,
+      0, 0, lensW, lensW
+    );
+
+    // Subtle precision center crosshair
+    lctx.strokeStyle = "rgba(255, 90, 31, 0.55)";
+    lctx.lineWidth = 1;
+    lctx.beginPath();
+    lctx.moveTo(lensW / 2 - 12, lensW / 2); lctx.lineTo(lensW / 2 + 12, lensW / 2);
+    lctx.moveTo(lensW / 2, lensW / 2 - 12); lctx.lineTo(lensW / 2, lensW / 2 + 12);
+    lctx.stroke();
+
+    els.loupeLens.style.left = `${e.clientX}px`;
+    els.loupeLens.style.top = `${e.clientY}px`;
+    els.loupeLens.classList.remove("hidden");
+  }
+
+  [els.baseCanvas, els.enhCanvas].forEach((canvas) => {
+    canvas.addEventListener("pointermove", (e) => renderLoupe(canvas, e));
+    canvas.addEventListener("pointerleave", () => els.loupeLens.classList.add("hidden"));
+  });
+
+  els.btnLoupe.addEventListener("click", () => {
+    state.loupeOn = !state.loupeOn;
+    els.btnLoupe.classList.toggle("active", state.loupeOn);
+    document.body.classList.toggle("loupe-active", state.loupeOn);
+    if (!state.loupeOn) els.loupeLens.classList.add("hidden");
+    showToast(state.loupeOn ? "2.5× Loupe active — hover Baseline or Enhanced to inspect pixels." : "Inspection loupe off.");
+  });
+
+  // Split Compare Drag
   let draggingCmp = false;
   function updateCompare(clientX) {
     const r = els.cmpStage.getBoundingClientRect();
@@ -1111,61 +1466,108 @@
   els.cmpStage.addEventListener("pointermove", (e) => { if (draggingCmp) updateCompare(e.clientX); });
   els.cmpStage.addEventListener("pointerup", () => { draggingCmp = false; });
 
-  // Events
-  els.btnToggleControls.addEventListener("click", () => {
-    els.controlsPanel.classList.toggle("mobile-open");
-  });
-
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setView(btn.dataset.view));
-  });
-
+  // Segmented Button Groups
   els.upscaleGroup.addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn");
     if (!btn) return;
     state.upscale = Number(btn.dataset.upscale);
-    els.upscaleGroup.querySelectorAll(".seg-btn").forEach((b) => {
-      b.classList.toggle("active", b === btn);
-    });
+    els.upscaleGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    markPresetChip(null);
     syncControlUI();
   });
 
+  els.deblurMethodGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    els.deblur.value = btn.dataset.deblur;
+    els.deblurMethodGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    markPresetChip(null);
+    syncControlUI();
+  });
+
+  els.blurTypeGroup.addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    els.blurType.value = btn.dataset.psf;
+    els.blurTypeGroup.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    markPresetChip(null);
+    syncControlUI();
+  });
+
+  // Preset Chips
+  els.presetGrid.addEventListener("click", (e) => {
+    const chip = e.target.closest(".preset-chip");
+    if (!chip) return;
+    const key = chip.dataset.preset;
+    if (!PRESETS[key]) return;
+    applyParams(PRESETS[key], true);
+    markPresetChip(key);
+    executeEnhance();
+    showToast(`Applied ${chip.textContent} optical preset.`);
+  });
+
+  // Double-click any slider to reset to default
+  document.querySelectorAll(".slider").forEach((sl) => {
+    sl.addEventListener("dblclick", () => {
+      if (sl.dataset.default !== undefined && !sl.disabled) {
+        sl.value = sl.dataset.default;
+        markPresetChip(null);
+        syncControlUI();
+      }
+    });
+  });
+
+  // Standard Control Bindings
   [
     els.xrMin, els.xrMax, els.yrMin, els.yrMax,
     els.denoise, els.autoGamma, els.gamma, els.brightness, els.contrast,
-    els.deblur, els.blurType, els.blurSize, els.angle, els.iters, els.balance,
+    els.blurSize, els.angle, els.iters, els.balance,
     els.clahe, els.sharpen, els.radius,
   ].forEach((input) => {
-    input.addEventListener("input", syncControlUI);
+    input.addEventListener("input", () => { markPresetChip(null); syncControlUI(); });
     input.addEventListener("change", syncControlUI);
   });
 
+  // Tabs & Mobile Controls Drawer
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setView(btn.dataset.view));
+  });
+  els.btnToggleControls.addEventListener("click", () => {
+    els.controlsPanel.classList.toggle("mobile-open");
+  });
+
+  // File Input & Full-Window Drag-and-Drop
   els.fileInput.addEventListener("change", (e) => {
     if (e.target.files?.[0]) loadFile(e.target.files[0]);
     e.target.value = "";
   });
 
-  ["dragenter", "dragover"].forEach((ev) => {
-    els.dropTarget.addEventListener(ev, (e) => {
-      e.preventDefault();
-      els.dropTarget.classList.add("drag-over");
-    });
+  window.addEventListener("dragenter", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    state.dragDepth++;
+    els.globalDrop.classList.remove("hidden");
   });
-  ["dragleave", "drop"].forEach((ev) => {
-    els.dropTarget.addEventListener(ev, (e) => {
-      e.preventDefault();
-      els.dropTarget.classList.remove("drag-over");
-    });
+  window.addEventListener("dragover", (e) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
   });
-  els.dropTarget.addEventListener("drop", (e) => {
+  window.addEventListener("dragleave", () => {
+    state.dragDepth = Math.max(0, state.dragDepth - 1);
+    if (state.dragDepth === 0) els.globalDrop.classList.add("hidden");
+  });
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    state.dragDepth = 0;
+    els.globalDrop.classList.add("hidden");
     if (e.dataTransfer?.files?.[0]) loadFile(e.dataTransfer.files[0]);
   });
 
+  // Primary Actions
   els.btnDemo.addEventListener("click", () => {
-    loadSourceCanvas(generateDemoCanvas(), "demo_motion_plate.png", DEMO_PRESET);
+    loadSourceCanvas(generateDemoCanvas(), "demo_motion_plate.png", DEMO_PRESET, "motion_plate");
     showToast("Loaded synthetic motion-blurred demo plate.");
   });
-
   els.btnEnhance.addEventListener("click", executeEnhance);
   els.btnRunSweep.addEventListener("click", executeSweep);
 
@@ -1173,13 +1575,14 @@
     if (!els.enhCanvas.width) return;
     const a = document.createElement("a");
     const stem = state.filename.replace(/\.[^.]+$/, "");
-    a.download = `${stem}_enhanced.png`;
+    a.download = `${stem}_optik_enhanced.png`;
     a.href = els.enhCanvas.toDataURL("image/png");
     a.click();
   });
 
   els.btnReset.addEventListener("click", () => {
-    applyParams(DEFAULTS);
+    applyParams(DEFAULTS, false);
+    markPresetChip(null);
     executeEnhance();
   });
 
@@ -1197,5 +1600,6 @@
     }
   });
 
-  loadSourceCanvas(generateDemoCanvas(), "demo_motion_plate.png", DEMO_PRESET);
+  // Boot with synthetic demo plate & Motion Plate preset
+  loadSourceCanvas(generateDemoCanvas(), "demo_motion_plate.png", DEMO_PRESET, "motion_plate");
 })();
