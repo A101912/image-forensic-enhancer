@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Image Forensic Enhancer — Browser Deconvolution &amp; Restoration Tool</title>
+  <meta name="description" content="Free browser-based forensic image enhancer with crop, upscale, denoise, auto-gamma, 2D FFT Richardson-Lucy &amp; Wiener deconvolution, CLAHE, unsharp mask, and motion blur sweep. Photos never leave your device." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./web/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="7"></circle>
+          <path d="M21 21l-4.35-4.35"></path>
+          <path d="M11 8v6"></path>
+          <path d="M8 11h6"></path>
+        </svg>
+      </div>
+      <div>
+        <h1>Image Forensic Enhancer</h1>
+        <p class="subtitle">100% in-browser &middot; Crop &rarr; Upscale &rarr; Denoise &rarr; Tone &rarr; Deconvolve &rarr; CLAHE &rarr; Sharpen</p>
+      </div>
+    </div>
+
+    <nav class="view-tabs" aria-label="Workspace views">
+      <button id="tab-tripanel" class="tab-btn active" data-view="tripanel" type="button">3-Panel View</button>
+      <button id="tab-compare" class="tab-btn" data-view="compare" type="button">Split Compare</button>
+      <button id="tab-sweep" class="tab-btn" data-view="sweep" type="button">Motion Sweep</button>
+      <button id="tab-guide" class="tab-btn" data-view="guide" type="button">Tuning Guide</button>
+    </nav>
+
+    <div class="topbar-actions">
+      <button id="btn-toggle-controls" class="btn btn-secondary mobile-only" type="button">Controls</button>
+      <button id="btn-demo" class="btn btn-secondary" type="button">Demo Plate</button>
+      <label class="btn btn-secondary file-trigger" for="file-input">Upload Photo</label>
+      <input id="file-input" type="file" accept="image/*" hidden />
+      <button id="btn-download" class="btn btn-secondary" type="button" disabled>Save PNG</button>
+      <button id="btn-enhance" class="btn btn-primary" type="button">Enhance</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside id="controls-panel" class="controls-panel" aria-label="Enhancement parameters">
+      <div class="panel-header">
+        <span class="panel-title">Pipeline Parameters</span>
+        <button id="btn-reset" class="link-btn" type="button">Reset defaults</button>
+      </div>
+
+      <div class="controls-scroll">
+        <!-- Stage 1: Region & Scale -->
+        <section class="stage">
+          <div class="stage-head">
+            <h2>1. Region &amp; Scale</h2>
+            <button id="btn-reset-crop" class="link-btn" type="button">Full frame</button>
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="xr-min">Crop X (%)</label>
+              <span id="val-xr" class="mono-val">0% – 100%</span>
+            </div>
+            <div class="dual-range">
+              <input id="xr-min" type="range" min="0" max="98" step="1" value="0" aria-label="Crop X start percent" />
+              <input id="xr-max" type="range" min="2" max="100" step="1" value="100" aria-label="Crop X end percent" />
+            </div>
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="yr-min">Crop Y (%)</label>
+              <span id="val-yr" class="mono-val">0% – 100%</span>
+            </div>
+            <div class="dual-range">
+              <input id="yr-min" type="range" min="0" max="98" step="1" value="0" aria-label="Crop Y start percent" />
+              <input id="yr-max" type="range" min="2" max="100" step="1" value="100" aria-label="Crop Y end percent" />
+            </div>
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label>Upscale Factor</label>
+              <span id="val-upscale" class="mono-val">2&times;</span>
+            </div>
+            <div id="upscale-group" class="segmented" role="group" aria-label="Upscale factor">
+              <button type="button" class="seg-btn" data-upscale="1">1&times;</button>
+              <button type="button" class="seg-btn active" data-upscale="2">2&times;</button>
+              <button type="button" class="seg-btn" data-upscale="3">3&times;</button>
+              <button type="button" class="seg-btn" data-upscale="4">4&times;</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Stage 2: Denoise & Tone -->
+        <section class="stage">
+          <div class="stage-head">
+            <h2>2. Denoise &amp; Tone</h2>
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="denoise">Denoise strength</label>
+              <span id="val-denoise" class="mono-val">3.0</span>
+            </div>
+            <input id="denoise" type="range" min="0" max="15" step="0.5" value="3.0" />
+          </div>
+
+          <label class="checkbox-row">
+            <input id="auto-gamma" type="checkbox" checked />
+            <span>Auto brightness (auto gamma)</span>
+          </label>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="gamma">Gamma (manual)</label>
+              <span id="val-gamma" class="mono-val">Auto</span>
+            </div>
+            <input id="gamma" type="range" min="0.3" max="3.0" step="0.05" value="1.0" disabled />
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="brightness">Brightness</label>
+              <span id="val-brightness" class="mono-val">0</span>
+            </div>
+            <input id="brightness" type="range" min="-100" max="100" step="1" value="0" />
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="contrast">Contrast</label>
+              <span id="val-contrast" class="mono-val">1.00</span>
+            </div>
+            <input id="contrast" type="range" min="0.5" max="2.5" step="0.05" value="1.0" />
+          </div>
+        </section>
+
+        <!-- Stage 3: Deconvolution -->
+        <section class="stage">
+          <div class="stage-head">
+            <h2>3. Deblur (Deconvolution)</h2>
+          </div>
+
+          <div class="control-group">
+            <label class="field-label" for="deblur">Deconvolution method</label>
+            <select id="deblur" class="select-input">
+              <option value="Richardson-Lucy" selected>Richardson-Lucy</option>
+              <option value="Wiener">Wiener</option>
+              <option value="None">None (skip deblur)</option>
+            </select>
+          </div>
+
+          <div id="deblur-fields">
+            <div class="control-group">
+              <label class="field-label" for="blur-type">Point spread function (PSF)</label>
+              <select id="blur-type" class="select-input">
+                <option value="Motion" selected>Motion</option>
+                <option value="Gaussian">Gaussian</option>
+                <option value="Disk (defocus)">Disk (defocus)</option>
+              </select>
+            </div>
+
+            <div class="psf-row">
+              <div class="psf-sliders">
+                <div class="control-group">
+                  <div class="control-row">
+                    <label for="blur-size">Blur size (orig. px)</label>
+                    <span id="val-blur-size" class="mono-val">11.0</span>
+                  </div>
+                  <input id="blur-size" type="range" min="1" max="60" step="0.5" value="11.0" />
+                </div>
+
+                <div class="control-group" id="angle-wrap">
+                  <div class="control-row">
+                    <label for="angle">Motion angle (&deg;)</label>
+                    <span id="val-angle" class="mono-val">12&deg;</span>
+                  </div>
+                  <input id="angle" type="range" min="0" max="180" step="1" value="12" />
+                </div>
+              </div>
+
+              <div class="psf-preview-box" title="Live Point Spread Function kernel">
+                <canvas id="psf-canvas" width="72" height="72"></canvas>
+                <span class="psf-caption">PSF</span>
+              </div>
+            </div>
+
+            <div class="control-group" id="iters-wrap">
+              <div class="control-row">
+                <label for="iters">RL iterations</label>
+                <span id="val-iters" class="mono-val">18</span>
+              </div>
+              <input id="iters" type="range" min="1" max="60" step="1" value="18" />
+            </div>
+
+            <div class="control-group hidden" id="balance-wrap">
+              <div class="control-row">
+                <label for="balance">Wiener smoothing</label>
+                <span id="val-balance" class="mono-val">0.050</span>
+              </div>
+              <input id="balance" type="range" min="0.005" max="0.5" step="0.005" value="0.05" />
+            </div>
+          </div>
+        </section>
+
+        <!-- Stage 4: Local Contrast & Sharpen -->
+        <section class="stage">
+          <div class="stage-head">
+            <h2>4. Local Contrast &amp; Sharpen</h2>
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="clahe">Local contrast (CLAHE)</label>
+              <span id="val-clahe" class="mono-val">2.0</span>
+            </div>
+            <input id="clahe" type="range" min="0" max="8" step="0.5" value="2.0" />
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="sharpen">Sharpen amount</label>
+              <span id="val-sharpen" class="mono-val">0.5</span>
+            </div>
+            <input id="sharpen" type="range" min="0" max="3" step="0.1" value="0.5" />
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="radius">Sharpen radius</label>
+              <span id="val-radius" class="mono-val">1.5</span>
+            </div>
+            <input id="radius" type="range" min="0.5" max="5" step="0.1" value="1.5" />
+          </div>
+        </section>
+      </div>
+
+      <div class="panel-footer">
+        <span class="shortcut-hint">Photos stay on your device &middot; Ctrl+Enter to enhance</span>
+      </div>
+    </aside>
+
+    <section id="drop-target" class="stage-area" aria-label="Image inspection canvas">
+      <div class="telemetry-bar">
+        <div class="telemetry-item">
+          <span class="t-label">File</span>
+          <span id="meta-file" class="t-val">demo_motion_plate.png</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="t-label">Output</span>
+          <span id="meta-dims" class="t-val mono-val">&mdash;</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="t-label">Baseline Sharpness</span>
+          <span id="meta-base-sharp" class="t-val mono-val">&mdash;</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="t-label">Enhanced Sharpness</span>
+          <span id="meta-enh-sharp" class="t-val mono-val accent-teal">&mdash;</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="t-label">Compute</span>
+          <span id="meta-time" class="t-val mono-val">&mdash;</span>
+        </div>
+      </div>
+
+      <!-- View 1: 3-Panel Forensic Comparison -->
+      <div id="view-tripanel" class="view-pane">
+        <div class="tripanel-grid">
+          <figure class="image-frame">
+            <figcaption class="frame-head">
+              <span>Original <small class="muted">(drag to crop ROI or drop photo)</small></span>
+              <span id="orig-dims" class="mono-val">&mdash;</span>
+            </figcaption>
+            <div class="canvas-wrap">
+              <canvas id="original-canvas"></canvas>
+            </div>
+          </figure>
+
+          <figure class="image-frame">
+            <figcaption class="frame-head">
+              <span>Baseline <small class="muted">(crop + upscale)</small></span>
+              <span id="panel-base-sharp" class="mono-val">&mdash;</span>
+            </figcaption>
+            <div class="canvas-wrap">
+              <canvas id="baseline-canvas"></canvas>
+            </div>
+          </figure>
+
+          <figure class="image-frame frame-highlight">
+            <figcaption class="frame-head">
+              <span>Enhanced</span>
+              <span id="panel-enh-sharp" class="mono-val accent-teal">&mdash;</span>
+            </figcaption>
+            <div class="canvas-wrap">
+              <canvas id="enhanced-canvas"></canvas>
+            </div>
+          </figure>
+        </div>
+
+        <p class="honest-banner">
+          <strong>Honest limits:</strong> Deconvolution can only recover detail still encoded in the pixels (such as motion blur, defocus, or underexposure). Over-aggressive settings introduce ringing halos and false patterns &mdash; always verify against the Baseline panel. Everything runs locally in your browser; images are never uploaded.
+        </p>
+      </div>
+
+      <!-- View 2: Split-Screen Wipe Comparison -->
+      <div id="view-compare" class="view-pane hidden">
+        <div class="compare-shell">
+          <div class="compare-toolbar">
+            <span>Drag the divider left or right to inspect Baseline vs Enhanced pixel-for-pixel</span>
+            <span id="compare-pct" class="mono-val">50%</span>
+          </div>
+          <div id="compare-stage" class="compare-stage">
+            <img id="cmp-enhanced" class="cmp-layer" alt="Enhanced comparison view" />
+            <div id="cmp-clip" class="cmp-clip">
+              <img id="cmp-baseline" class="cmp-layer" alt="Baseline comparison view" />
+            </div>
+            <div id="cmp-divider" class="cmp-divider">
+              <div class="cmp-handle" aria-hidden="true">&harr;</div>
+            </div>
+            <span class="cmp-tag cmp-tag-left">Baseline</span>
+            <span class="cmp-tag cmp-tag-right">Enhanced</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- View 3: Motion Parameter Sweep -->
+      <div id="view-sweep" class="view-pane hidden">
+        <div class="sweep-controls">
+          <div class="sweep-field">
+            <label for="sweep-lengths">Blur lengths (orig. px)</label>
+            <input id="sweep-lengths" type="text" class="text-input" value="7, 11, 18" />
+          </div>
+          <div class="sweep-field">
+            <label for="sweep-angles">Angles (&deg;)</label>
+            <input id="sweep-angles" type="text" class="text-input" value="0, 12, 45, 90" />
+          </div>
+          <div class="sweep-field sweep-field-sm">
+            <label for="sweep-iters">RL iterations</label>
+            <input id="sweep-iters" type="number" class="text-input" min="1" max="40" value="12" />
+          </div>
+          <button id="btn-run-sweep" class="btn btn-primary" type="button">Run Motion Sweep</button>
+        </div>
+        <p class="sweep-tip">Tip: Crop tightly around the license plate or text first so the sweep runs fast. Click any tile to apply its angle and blur length.</p>
+        <div id="sweep-grid" class="sweep-grid">
+          <div class="sweep-empty">Click <strong>Run Motion Sweep</strong> to test multiple blur lengths and angles side by side.</div>
+        </div>
+      </div>
+
+      <!-- View 4: Tuning Guide -->
+      <div id="view-guide" class="view-pane hidden">
+        <div class="guide-content">
+          <h2>Forensic Tuning Guide</h2>
+          <p class="guide-lead">
+            The pipeline executes in strict forensic order:
+            <strong>Crop &rarr; Upscale &rarr; Edge-Preserving Denoise &rarr; Tone/Gamma &rarr; Luminance Deconvolution (2D FFT) &rarr; 8&times;8 CLAHE &rarr; Unsharp Mask</strong>.
+            Denoising runs before deconvolution because deconvolution amplifies high-frequency sensor noise.
+          </p>
+
+          <table class="guide-table">
+            <thead>
+              <tr>
+                <th>Symptom / Problem</th>
+                <th>Recommended Adjustment</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Too dark / too bright</td>
+                <td>Keep <strong>Auto brightness</strong> on, or turn it off and raise <strong>Gamma</strong> (&gt; 1.0 brightens shadows).</td>
+              </tr>
+              <tr>
+                <td>Streaky blur (moving vehicle / camera shake)</td>
+                <td>Set PSF to <strong>Motion</strong>, match <strong>Motion angle</strong> to the streak direction, and tune <strong>Blur size</strong> to streak length in original pixels.</td>
+              </tr>
+              <tr>
+                <td>Everything is soft / out of focus</td>
+                <td>Switch PSF to <strong>Disk (defocus)</strong> or <strong>Gaussian</strong> and raise <strong>Blur size</strong> gradually.</td>
+              </tr>
+              <tr>
+                <td>Grainy / speckled output</td>
+                <td>Increase <strong>Denoise strength</strong>, reduce <strong>RL iterations</strong>, or switch to <strong>Wiener</strong> and raise smoothing.</td>
+              </tr>
+              <tr>
+                <td>Halos / ripples around high-contrast edges</td>
+                <td>Lower <strong>Blur size</strong>, reduce <strong>RL iterations</strong>, or dial back <strong>Sharpen amount</strong>.</td>
+              </tr>
+              <tr>
+                <td>Text or license plate is tiny</td>
+                <td>Drag a tight crop box on the <strong>Original</strong> panel first, then switch <strong>Upscale</strong> to 3&times; or 4&times;.</td>
+              </tr>
+              <tr>
+                <td>Unknown blur direction or length</td>
+                <td>Open the <strong>Motion Sweep</strong> tab, run a grid over the cropped region, and click the cleanest tile.</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div class="guide-callout">
+            <h3>Honest Physical Limits</h3>
+            <p>
+              Deconvolution inverts a point spread function on information still encoded in the pixels.
+              It can make motion-blurred or underexposed characters legible, but it cannot invent detail destroyed by extreme blur or heavy compression.
+              Always verify readings against the <strong>Baseline</strong> panel.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Loading overlay -->
+      <div id="busy-overlay" class="busy-overlay hidden" role="status" aria-live="polite">
+        <div class="spinner"></div>
+        <span id="busy-text">Enhancing image&hellip;</span>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="alert"></div>
+  <script src="./web/enhancer.js"></script>
+</body>
+</html>
