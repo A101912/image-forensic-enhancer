@@ -166,8 +166,8 @@
     const pad = Math.min(psfSize, Math.max(w, h) - 1);
     const pw = w + 2 * pad;
     const ph = h + 2 * pad;
-    const fw = nextPow2(pw);
-    const fh = nextPow2(ph);
+    const fw = nextPow2(Math.max(pw, psfSize));
+    const fh = nextPow2(Math.max(ph, psfSize));
     const N = fw * fh;
 
     const gRe = new Float32Array(N);
