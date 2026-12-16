@@ -63,7 +63,8 @@ body {
   display: none !important;
 }
 
-.mobile-only {
+.mobile-only,
+.btn.mobile-only {
   display: none;
 }
 
@@ -1398,7 +1399,8 @@ body {
   body { overflow: auto; height: auto; min-height: 100%; }
   .topbar { flex-wrap: wrap; padding: 10px 12px; }
   .subtitle { display: none; }
-  .mobile-only { display: inline-flex; }
+  .mobile-only,
+  .btn.mobile-only { display: inline-flex; }
   .workspace { grid-template-columns: 1fr; }
   .controls-panel {
     display: none;
