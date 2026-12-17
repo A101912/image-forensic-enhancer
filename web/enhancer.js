@@ -1,18 +1,19 @@
 (() => {
   "use strict";
 
-  // =========================================================================
-  // 1. PURE JS FORENSIC IMAGE ENHANCEMENT ENGINE (browser port of Colab code)
-  // =========================================================================
+  // browser port of the forensic image enhancement pipeline
 
+  // round up to next power of 2 for radix-2 FFT
   function nextPow2(n) {
     let p = 1;
     while (p < n) p <<= 1;
     return p;
   }
 
+  // in-place 1D radix-2 Cooley-Tukey FFT (forward or inverse)
   function fft1d(re, im, invert) {
     const n = re.length;
+    // bit-reversal permutation
     for (let i = 1, j = 0; i < n; i++) {
       let bit = n >> 1;
       for (; j & bit; bit >>= 1) j ^= bit;
@@ -22,6 +23,7 @@
         t = im[i]; im[i] = im[j]; im[j] = t;
       }
     }
+    // butterfly stages
     const sign = invert ? 1 : -1;
     for (let len = 2; len <= n; len <<= 1) {
       const ang = (2 * Math.PI / len) * sign;
@@ -50,6 +52,7 @@
     }
   }
 
+  // 2D FFT by running 1D FFT across every row and then every column
   function fft2d(re, im, W, H, invert) {
     const rowRe = new Float32Array(W);
     const rowIm = new Float32Array(W);
@@ -76,6 +79,7 @@
     }
   }
 
+  // straight-line motion blur PSF using Bresenham line drawing
   function motionPsf(length, angleDeg) {
     const len = Math.max(1, Math.round(length));
     const size = (len % 2 === 1) ? len : len + 1;
@@ -102,6 +106,7 @@
     return { data: k, size };
   }
 
+  // 2D Gaussian blur PSF for general softness
   function gaussianPsf(sigma) {
     const s = Math.max(0.3, sigma);
     const size = (Math.floor(6 * s + 1) | 1);
@@ -122,6 +127,7 @@
     return { data: k, size };
   }
 
+  // filled circular disk PSF for out-of-focus blur
   function diskPsf(radius) {
     const r = Math.max(1.0, radius);
     const size = Math.floor(2 * Math.ceil(r) + 1);
@@ -144,6 +150,7 @@
     return { data: k, size };
   }
 
+  // build the selected PSF scaled by the current upscale factor
   function makePsf(p) {
     const s = p.blur_size * p.upscale;
     if (p.blur_type === "Motion") return motionPsf(s, p.angle);
@@ -151,6 +158,7 @@
     return diskPsf(Math.max(s / 2.0, 1.0));
   }
 
+  // mirror out-of-bounds indices for reflection padding
   function reflectIndex(i, n) {
     if (n <= 1) return 0;
     while (i < 0 || i >= n) {
@@ -160,6 +168,7 @@
     return i;
   }
 
+  // deconvolve a single luminance channel in [0, 1] using Wiener or Richardson-Lucy
   function deconvolveChannel(ch, w, h, psfObj, method, iters, balance) {
     const psfSize = psfObj.size;
     const psf = psfObj.data;
@@ -170,6 +179,7 @@
     const fh = nextPow2(Math.max(ph, psfSize));
     const N = fw * fh;
 
+    // reflection-pad the channel into the power-of-2 FFT grid to cut down edge ringing
     const gRe = new Float32Array(N);
     const gIm = new Float32Array(N);
     for (let y = 0; y < fh; y++) {
@@ -182,6 +192,7 @@
       }
     }
 
+    // center-shift the PSF to (0, 0) and transform it to frequency space
     const hRe = new Float32Array(N);
     const hIm = new Float32Array(N);
     const half = psfSize >> 1;
@@ -196,6 +207,7 @@
 
     let outFull;
     if (method === "Wiener") {
+      // Laplacian regularization kernel (matches skimage.restoration.wiener)
       const regRe = new Float32Array(N);
       const regIm = new Float32Array(N);
       regRe[0] = 4;
@@ -205,6 +217,7 @@
       regRe[(fh - 1) * fw] = -1;
       fft2d(regRe, regIm, fw, fh, false);
 
+      // Wiener filter: conj(H) * G / (|H|^2 + balance * |L|^2)
       fft2d(gRe, gIm, fw, fh, false);
       const fRe = new Float32Array(N);
       const fIm = new Float32Array(N);
@@ -219,12 +232,14 @@
       fft2d(fRe, fIm, fw, fh, true);
       outFull = fRe;
     } else {
+      // iterative Richardson-Lucy deconvolution
       const est = new Float32Array(N);
       est.fill(0.5);
       const tmpRe = new Float32Array(N);
       const tmpIm = new Float32Array(N);
 
       for (let it = 0; it < iters; it++) {
+        // convolve current estimate with the PSF
         tmpRe.set(est);
         tmpIm.fill(0);
         fft2d(tmpRe, tmpIm, fw, fh, false);
@@ -236,11 +251,13 @@
         }
         fft2d(tmpRe, tmpIm, fw, fh, true);
 
+        // divide observed image by blurred estimate
         for (let i = 0; i < N; i++) {
           const denom = tmpRe[i] > 1e-6 ? tmpRe[i] : 1e-6;
           tmpRe[i] = gRe[i] / denom;
           tmpIm[i] = 0;
         }
+        // correlate ratio with flipped PSF (conjugate in frequency space)
         fft2d(tmpRe, tmpIm, fw, fh, false);
         for (let i = 0; i < N; i++) {
           const ar = tmpRe[i], ai = tmpIm[i];
@@ -250,6 +267,7 @@
         }
         fft2d(tmpRe, tmpIm, fw, fh, true);
 
+        // multiplicative update
         for (let i = 0; i < N; i++) {
           const v = est[i] * tmpRe[i];
           est[i] = v > 0 ? v : 0;
@@ -258,6 +276,7 @@
       outFull = est;
     }
 
+    // crop out the padding and clamp back to [0, 1]
     const out = new Float32Array(w * h);
     for (let y = 0; y < h; y++) {
       const sy = y + pad;
@@ -269,6 +288,7 @@
     return out;
   }
 
+  // deblur only the Y (brightness) channel in YCrCb to avoid colour fringes and run faster
   function deblurRgba(imgData, psfObj, method, iters, balance) {
     const { width: w, height: h, data } = imgData;
     const n = w * h;
@@ -276,6 +296,7 @@
     const Cr = new Float32Array(n);
     const Cb = new Float32Array(n);
 
+    // RGB -> YCrCb
     for (let i = 0, p = 0; i < n; i++, p += 4) {
       const r = data[p], g = data[p + 1], b = data[p + 2];
       const y = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -285,6 +306,7 @@
     }
 
     const Y2 = deconvolveChannel(Y, w, h, psfObj, method, iters, balance);
+    // YCrCb -> RGB
     const out = new Uint8ClampedArray(data.length);
     for (let i = 0, p = 0; i < n; i++, p += 4) {
       const y = Y2[i] * 255;
@@ -298,6 +320,7 @@
     return new ImageData(out, w, h);
   }
 
+  // bilateral filter to cut sensor noise while keeping sharp edges intact
   function denoiseRgba(imgData, strength) {
     if (strength <= 0) return imgData;
     const { width: w, height: h, data } = imgData;
@@ -308,6 +331,7 @@
     const inv2sS = 1 / (2 * sigmaS * sigmaS);
     const inv2sR = 1 / (2 * sigmaR * sigmaR);
 
+    // precompute spatial Gaussian weights
     const spatial = [];
     for (let dy = -rad; dy <= rad; dy++) {
       for (let dx = -rad; dx <= rad; dx++) {
@@ -343,11 +367,13 @@
     return new ImageData(out, w, h);
   }
 
+  // gamma (auto or manual), contrast stretch, and brightness offset using a 256-entry LUT
   function toneAdjustRgba(imgData, p) {
     const { width: w, height: h, data } = imgData;
     const out = new Uint8ClampedArray(data.length);
     let expo;
     if (p.auto_gamma) {
+      // push average brightness toward mid-grey
       let sum = 0;
       const n = w * h;
       for (let i = 0; i < data.length; i += 4) {
@@ -376,6 +402,7 @@
     return new ImageData(out, w, h);
   }
 
+  // 8x8 tile CLAHE on luminance to boost local contrast in dark regions
   function claheRgba(imgData, clipLimit) {
     if (clipLimit <= 0) return imgData;
     const { width: w, height: h, data } = imgData;
@@ -387,6 +414,7 @@
       lum[i] = Math.round(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
     }
 
+    // build clipped histogram and CDF for each tile
     const cdfs = new Array(tilesY);
     for (let ty = 0; ty < tilesY; ty++) {
       cdfs[ty] = new Array(tilesX);
@@ -423,6 +451,7 @@
       }
     }
 
+    // bilinearly blend neighboring tile CDFs to avoid visible tile seams
     const out = new Uint8ClampedArray(data.length);
     for (let y = 0; y < h; y++) {
       const gy = (y + 0.5) / tileH - 0.5;
@@ -451,6 +480,7 @@
     return new ImageData(out, w, h);
   }
 
+  // unsharp mask using a separable 1D Gaussian blur
   function unsharpRgba(imgData, amount, radius) {
     if (amount <= 0) return imgData;
     const { width: w, height: h, data } = imgData;
@@ -465,6 +495,7 @@
     }
     for (let i = 0; i < kernel.length; i++) kernel[i] /= ksum;
 
+    // horizontal blur pass
     const tmp = new Float32Array(w * h * 3);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
@@ -480,6 +511,7 @@
       }
     }
 
+    // vertical blur pass + add weighted high-frequency difference back
     const out = new Uint8ClampedArray(data.length);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
@@ -500,6 +532,7 @@
     return new ImageData(out, w, h);
   }
 
+  // variance of the 3x3 Laplacian as a rough sharpness metric
   function computeSharpness(imgData) {
     const { width: w, height: h, data } = imgData;
     if (w < 3 || h < 3) return 0;
@@ -521,6 +554,7 @@
     return Math.max(0, (sumSq / count) - mean * mean);
   }
 
+  // normalized luminance histogram for the HUD chart
   function computeLumaHist(imgData, bins = 48) {
     const { data } = imgData;
     const hist = new Float32Array(bins);
@@ -536,6 +570,7 @@
     return hist;
   }
 
+  // crop to selected ROI and upscale (capped at maxDim so the browser stays responsive)
   function cropAndUpscale(sourceCanvas, p, maxDim = 960) {
     const sw = sourceCanvas.width, sh = sourceCanvas.height;
     const x0 = Math.floor(sw * p.xr[0] / 100);
@@ -564,9 +599,11 @@
     return { imgData: ctx.getImageData(0, 0, tw, th), capped, effScale: tw / cw };
   }
 
+  // main enhancement pipeline: crop/upscale -> denoise -> tone -> deblur -> CLAHE -> sharpen
   function runPipeline(sourceCanvas, p) {
     const { imgData: baseData, capped, effScale } = cropAndUpscale(sourceCanvas, p, 960);
     let out = new ImageData(new Uint8ClampedArray(baseData.data), baseData.width, baseData.height);
+    // denoise before deblurring so deconvolution doesn't amplify grain
     if (p.denoise > 0) out = denoiseRgba(out, p.denoise);
     out = toneAdjustRgba(out, p);
     if (p.deblur !== "None") {
@@ -578,10 +615,9 @@
     return { baseData, enhData: out, capped };
   }
 
-  // =========================================================================
-  // 2. SYNTHETIC FORENSIC DEMO GENERATOR
-  // =========================================================================
+  // synthetic demo image generator
 
+  // spatial 2D convolution used to apply motion blur to the demo plate
   function convolveRgba(imgData, psfObj) {
     const { width: w, height: h, data } = imgData;
     const { data: k, size } = psfObj;
@@ -611,6 +647,7 @@
     return new ImageData(out, w, h);
   }
 
+  // draw a synthetic dark, motion-blurred license plate so the app works right on load
   function generateDemoCanvas() {
     const w = 520, h = 320;
     const c = document.createElement("canvas");
@@ -650,6 +687,7 @@
     ctx.font = "700 38px monospace";
     ctx.fillText("7K9-B42", 260, 196);
 
+    // blur with an 11px 12-deg motion PSF, then darken and add mild sensor noise
     const clean = ctx.getImageData(0, 0, w, h);
     const psf = motionPsf(11, 12);
     const blurred = convolveRgba(clean, psf);
@@ -669,9 +707,7 @@
     return c;
   }
 
-  // =========================================================================
-  // 3. PRESETS & UI CONTROLLER
-  // =========================================================================
+  // presets and UI state
 
   const DEFAULTS = {
     xr: [0, 100], yr: [0, 100], upscale: 2, denoise: 3.0,
@@ -681,6 +717,7 @@
     sharpen: 0.5, radius: 1.5,
   };
 
+  // one-click starting parameter sets for common blur/lighting cases
   const PRESETS = {
     motion_plate: {
       upscale: 2, denoise: 2.5, auto_gamma: true, gamma: 1.0, brightness: 0, contrast: 1.05,
@@ -711,6 +748,7 @@
     yr: [36, 72],
   };
 
+  // runtime UI state
   const state = {
     sourceCanvas: null,
     filename: "demo_motion_plate.png",
@@ -724,6 +762,7 @@
     dragDepth: 0,
   };
 
+  // grab DOM references once at startup
   const $ = (id) => document.getElementById(id);
   const els = {
     globalDrop: $("global-drop-overlay"),
@@ -766,13 +805,13 @@
     cmpDivider: $("cmp-divider"),
     cmpStage: $("compare-stage"),
     comparePct: $("compare-pct"),
-    // LEDs
+    // stage indicator LEDs
     ledCrop: $("led-crop"),
     ledTone: $("led-tone"),
     ledDeblur: $("led-deblur"),
     ledFinish: $("led-finish"),
     deblurBadge: $("deblur-badge"),
-    // Controls
+    // slider and button controls
     xrMin: $("xr-min"), xrMax: $("xr-max"),
     yrMin: $("yr-min"), yrMax: $("yr-max"),
     upscaleGroup: $("upscale-group"),
@@ -802,6 +841,7 @@
     },
   };
 
+  // brief notification toast in the bottom corner
   function showToast(msg) {
     els.toast.textContent = msg;
     els.toast.classList.remove("hidden");
@@ -809,6 +849,7 @@
     state.toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 3400);
   }
 
+  // toggle loading overlay and disable run buttons while processing
   function setBusy(on, label = "Processing 2D FFT…") {
     els.busyText.textContent = label;
     els.busyOverlay.classList.toggle("hidden", !on);
@@ -816,6 +857,7 @@
     els.btnRunSweep.disabled = on || !state.sourceCanvas;
   }
 
+  // update the orange track fill percentage on each range slider
   function updateSliderFills() {
     document.querySelectorAll(".slider").forEach((el) => {
       const min = Number(el.min), max = Number(el.max), val = Number(el.value);
@@ -824,6 +866,7 @@
     });
   }
 
+  // highlight whichever preset button is currently active
   function markPresetChip(name) {
     state.activePreset = name;
     els.presetGrid.querySelectorAll(".preset-chip").forEach((c) => {
@@ -831,6 +874,7 @@
     });
   }
 
+  // read all current slider and toggle values into a single params object
   function getParams() {
     let x0 = Number(els.xrMin.value), x1 = Number(els.xrMax.value);
     let y0 = Number(els.yrMin.value), y1 = Number(els.yrMax.value);
@@ -855,6 +899,7 @@
     };
   }
 
+  // load a parameter preset into the UI controls (optionally keeping the user's crop)
   function applyParams(p, keepCrop = false) {
     if (!keepCrop && p.xr && p.yr) {
       els.xrMin.value = p.xr[0]; els.xrMax.value = p.xr[1];
@@ -888,7 +933,7 @@
     syncControlUI();
   }
 
-  // Inferno-like ember palette for real PSF heatmap visualization
+  // map normalized PSF intensity [0, 1] to an inferno-style heatmap colour
   function infernoColor(t) {
     const v = Math.max(0, Math.min(1, t));
     const r = Math.min(255, Math.round(v < 0.5 ? v * 2 * 220 : 220 + (v - 0.5) * 2 * 35));
@@ -897,6 +942,7 @@
     return [r, g, b];
   }
 
+  // render the current PSF kernel in the sidebar preview box
   function drawPsfPreview() {
     const c = els.psfCanvas;
     const ctx = c.getContext("2d");
@@ -928,7 +974,7 @@
     }
     octx.putImageData(img, 0, 0);
 
-    // Subtle optical axis crosshairs
+    // center crosshairs
     ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -942,6 +988,7 @@
     ctx.drawImage(off, pad, pad, drawSize, drawSize);
   }
 
+  // draw the interactive motion-angle compass dial
   function drawCompass() {
     const c = els.compassCanvas;
     const ctx = c.getContext("2d");
@@ -952,14 +999,14 @@
     ctx.fillStyle = "#07080a";
     ctx.fillRect(0, 0, w, h);
 
-    // Outer calibrated ring
+    // outer ring
     ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
     ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.arc(cx, cy, R, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Degree tick marks every 15 deg
+    // tick marks every 15 degrees
     for (let deg = 0; deg < 360; deg += 15) {
       const rad = deg * Math.PI / 180;
       const major = deg % 45 === 0;
@@ -972,14 +1019,13 @@
       ctx.stroke();
     }
 
-    // Active motion blur streak vector
+    // current motion blur angle vector
     const angleDeg = Number(els.angle.value);
     const rad = angleDeg * Math.PI / 180;
     const len = R - 8;
     const dx = Math.cos(rad) * len;
     const dy = -Math.sin(rad) * len;
 
-    // Soft glow line
     ctx.strokeStyle = "rgba(255, 90, 31, 0.25)";
     ctx.lineWidth = 6;
     ctx.lineCap = "round";
@@ -988,7 +1034,6 @@
     ctx.lineTo(cx + dx, cy + dy);
     ctx.stroke();
 
-    // Crisp signal-orange vector
     ctx.strokeStyle = "#ff6830";
     ctx.lineWidth = 2.2;
     ctx.beginPath();
@@ -996,13 +1041,11 @@
     ctx.lineTo(cx + dx, cy + dy);
     ctx.stroke();
 
-    // End handle dots
     ctx.fillStyle = "#ff7846";
     ctx.beginPath();
     ctx.arc(cx + dx, cy + dy, 3.8, 0, Math.PI * 2);
     ctx.fill();
 
-    // Center hub
     ctx.fillStyle = "#f2f0eb";
     ctx.beginPath();
     ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
@@ -1011,6 +1054,7 @@
     els.compassDeg.textContent = `${angleDeg}°`;
   }
 
+  // plot baseline (grey) vs enhanced (mint) luminance histograms in the HUD
   function drawHistogram(baseData, enhData) {
     const c = els.histCanvas;
     const ctx = c.getContext("2d");
@@ -1022,7 +1066,7 @@
     const eHist = computeLumaHist(enhData, bins);
     const step = w / (bins - 1);
 
-    // Baseline fill (soft slate)
+    // baseline curve
     ctx.beginPath();
     ctx.moveTo(0, h);
     for (let i = 0; i < bins; i++) {
@@ -1033,7 +1077,7 @@
     ctx.fillStyle = "rgba(152, 160, 174, 0.22)";
     ctx.fill();
 
-    // Enhanced fill & phosphor mint curve
+    // enhanced curve
     ctx.beginPath();
     ctx.moveTo(0, h);
     for (let i = 0; i < bins; i++) {
@@ -1054,6 +1098,7 @@
     ctx.stroke();
   }
 
+  // draw the original image with a darkened mask and crop box around the selected ROI
   function drawOriginalOverlay() {
     if (!state.sourceCanvas) return;
     const src = state.sourceCanvas;
@@ -1071,14 +1116,14 @@
     const rw = Math.max(2, x1 - x0);
     const rh = Math.max(2, y1 - y0);
 
-    // Dim outside region
+    // dim everything outside the crop region
     ctx.fillStyle = "rgba(6, 7, 9, 0.54)";
     ctx.fillRect(0, 0, w, y0);
     ctx.fillRect(0, y1, w, h - y1);
     ctx.fillRect(0, y0, x0, rh);
     ctx.fillRect(x1, y0, w - x1, rh);
 
-    // Fine optical bounding hairline
+    // dashed crop border
     const scale = Math.max(1, Math.max(w, h) / 480);
     ctx.strokeStyle = "rgba(255, 90, 31, 0.55)";
     ctx.lineWidth = Math.max(1, scale);
@@ -1086,23 +1131,19 @@
     ctx.strokeRect(x0, y0, rw, rh);
     ctx.setLineDash([]);
 
-    // Precision L-bracket viewfinder corners
+    // corner brackets
     const cl = Math.min(18 * scale, rw * 0.25, rh * 0.25);
     ctx.strokeStyle = "#ff6830";
     ctx.lineWidth = Math.max(2.2, 2.5 * scale);
     ctx.lineCap = "square";
     ctx.beginPath();
-    // TL
     ctx.moveTo(x0, y0 + cl); ctx.lineTo(x0, y0); ctx.lineTo(x0 + cl, y0);
-    // TR
     ctx.moveTo(x1 - cl, y0); ctx.lineTo(x1, y0); ctx.lineTo(x1, y0 + cl);
-    // BL
     ctx.moveTo(x0, y1 - cl); ctx.lineTo(x0, y1); ctx.lineTo(x0 + cl, y1);
-    // BR
     ctx.moveTo(x1 - cl, y1); ctx.lineTo(x1, y1); ctx.lineTo(x1, y1 - cl);
     ctx.stroke();
 
-    // Floating ROI dimension badge
+    // pixel size label next to the crop box
     const label = `${rw}×${rh} px`;
     const fontSize = Math.max(11, Math.round(11 * scale));
     ctx.font = `600 ${fontSize}px "JetBrains Mono", monospace`;
@@ -1121,6 +1162,7 @@
     ctx.fillText(label, bx + padX, by + boxH / 2 + 0.5);
   }
 
+  // refresh all readout labels, visibility toggles, LEDs, and previews after any control change
   function syncControlUI() {
     let x0 = Number(els.xrMin.value), x1 = Number(els.xrMax.value);
     if (x0 >= x1) { x1 = Math.min(100, x0 + 2); els.xrMax.value = x1; }
@@ -1143,6 +1185,7 @@
     els.valSharpen.textContent = Number(els.sharpen.value).toFixed(1);
     els.valRadius.textContent = `${Number(els.radius.value).toFixed(1)} px`;
 
+    // only show controls relevant to the selected deblur method and PSF type
     const m = els.deblur.value;
     const isMotion = els.blurType.value === "Motion";
     els.deblurFields.classList.toggle("hidden", m === "None");
@@ -1152,7 +1195,7 @@
     els.compassCell.classList.toggle("dimmed", !isMotion);
     els.deblurBadge.textContent = m === "None" ? "BYPASS" : "2D FFT";
 
-    // Live hardware LEDs
+    // update active status LEDs for each stage
     els.ledCrop.classList.toggle("active", x0 > 0 || x1 < 100 || y0 > 0 || y1 < 100 || state.upscale > 1);
     els.ledTone.classList.toggle("active", Number(els.denoise.value) > 0 || els.autoGamma.checked || Number(els.gamma.value) !== 1 || Number(els.brightness.value) !== 0 || Number(els.contrast.value) !== 1);
     els.ledDeblur.classList.toggle("active", m !== "None");
@@ -1164,6 +1207,7 @@
     drawOriginalOverlay();
   }
 
+  // switch between the 4 workspace tabs
   function setView(viewName) {
     state.activeView = viewName;
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1175,9 +1219,11 @@
     if (viewName !== "tripanel") els.loupeLens.classList.add("hidden");
   }
 
+  // run the enhancement pipeline and update canvases, split view, sharpness stats, and histogram
   function executeEnhance() {
     if (!state.sourceCanvas) return;
     setBusy(true, "Processing 2D FFT pipeline…");
+    // defer slightly so the loading spinner renders before blocking the main thread
     requestAnimationFrame(() => setTimeout(() => {
       try {
         const t0 = performance.now();
@@ -1193,6 +1239,7 @@
         els.enhCanvas.height = enhData.height;
         els.enhCanvas.getContext("2d").putImageData(enhData, 0, 0);
 
+        // keep split-compare images in sync
         els.cmpBaseline.src = els.baseCanvas.toDataURL("image/png");
         els.cmpEnhanced.src = els.enhCanvas.toDataURL("image/png");
 
@@ -1222,6 +1269,7 @@
     }, 18));
   }
 
+  // run a grid of motion blur angles and lengths so the user can pick the sharpest candidate
   function executeSweep() {
     if (!state.sourceCanvas) return;
     const parseNums = (str, fb) => {
@@ -1237,6 +1285,7 @@
       try {
         const t0 = performance.now();
         const p = getParams();
+        // cap resolution to 420px and denoise to 5 so the sweep finishes quickly
         const sweepP = { ...p, denoise: Math.min(p.denoise, 5) };
         const { imgData: cropped, effScale } = cropAndUpscale(state.sourceCanvas, sweepP, 420);
         const denoised = sweepP.denoise > 0 ? denoiseRgba(cropped, sweepP.denoise) : cropped;
@@ -1261,6 +1310,7 @@
         els.sweepGrid.innerHTML = "";
         els.sweepGrid.style.gridTemplateColumns = `repeat(${Math.min(lengths.length, 5)}, minmax(185px, 1fr))`;
 
+        // render each sweep result as a clickable tile that applies its angle and length
         items.forEach((item) => {
           const isBest = item.sharp === bestSharp;
           const btn = document.createElement("button");
@@ -1298,6 +1348,7 @@
     }, 18));
   }
 
+  // set a new source image canvas, reset or apply preset params, and run enhancement
   function loadSourceCanvas(canvas, filename, preset = null, presetName = null) {
     state.sourceCanvas = canvas;
     state.filename = filename;
@@ -1315,6 +1366,7 @@
     executeEnhance();
   }
 
+  // decode a user-uploaded file into an offscreen canvas locally in the browser
   function loadFile(file) {
     if (!file) return;
     const url = URL.createObjectURL(file);
@@ -1335,13 +1387,13 @@
     img.src = url;
   }
 
-  // Interactive Angle Compass Dragging
+  // drag on the compass dial to set motion angle (0 to 180 degrees)
   function updateCompassFromPointer(e) {
     const r = els.compassCanvas.getBoundingClientRect();
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
     const dx = e.clientX - cx;
-    const dy = -(e.clientY - cy); // math Y-up
+    const dy = -(e.clientY - cy); // flip Y so up is positive
     let deg = Math.round(Math.atan2(dy, dx) * 180 / Math.PI);
     deg = ((deg % 180) + 180) % 180;
     els.angle.value = deg;
@@ -1363,7 +1415,7 @@
     executeEnhance();
   });
 
-  // Interactive Drag-to-Crop on Original Canvas
+  // drag directly on the original image to set the crop ROI box
   function ptrToPct(e) {
     const r = els.origCanvas.getBoundingClientRect();
     return {
@@ -1394,7 +1446,7 @@
     executeEnhance();
   });
 
-  // Floating 2.5x Optical Inspection Loupe
+  // 2.5x hover magnifier over the baseline and enhanced canvases
   function renderLoupe(targetCanvas, e) {
     if (!state.loupeOn || !targetCanvas.width) {
       els.loupeLens.classList.add("hidden");
@@ -1423,7 +1475,7 @@
       0, 0, lensW, lensW
     );
 
-    // Subtle precision center crosshair
+    // center crosshair inside the loupe
     lctx.strokeStyle = "rgba(255, 90, 31, 0.55)";
     lctx.lineWidth = 1;
     lctx.beginPath();
@@ -1449,7 +1501,7 @@
     showToast(state.loupeOn ? "2.5× Loupe active — hover Baseline or Enhanced to inspect pixels." : "Inspection loupe off.");
   });
 
-  // Split Compare Drag
+  // split-screen before/after divider drag
   let draggingCmp = false;
   function updateCompare(clientX) {
     const r = els.cmpStage.getBoundingClientRect();
@@ -1466,7 +1518,7 @@
   els.cmpStage.addEventListener("pointermove", (e) => { if (draggingCmp) updateCompare(e.clientX); });
   els.cmpStage.addEventListener("pointerup", () => { draggingCmp = false; });
 
-  // Segmented Button Groups
+  // segmented button groups (upscale, deblur method, PSF type)
   els.upscaleGroup.addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn");
     if (!btn) return;
@@ -1494,7 +1546,7 @@
     syncControlUI();
   });
 
-  // Preset Chips
+  // one-click preset buttons
   els.presetGrid.addEventListener("click", (e) => {
     const chip = e.target.closest(".preset-chip");
     if (!chip) return;
@@ -1506,7 +1558,7 @@
     showToast(`Applied ${chip.textContent} optical preset.`);
   });
 
-  // Double-click any slider to reset to default
+  // double-click any slider to reset it to its default value
   document.querySelectorAll(".slider").forEach((sl) => {
     sl.addEventListener("dblclick", () => {
       if (sl.dataset.default !== undefined && !sl.disabled) {
@@ -1517,7 +1569,7 @@
     });
   });
 
-  // Standard Control Bindings
+  // sync UI readouts whenever any slider or checkbox changes
   [
     els.xrMin, els.xrMax, els.yrMin, els.yrMax,
     els.denoise, els.autoGamma, els.gamma, els.brightness, els.contrast,
@@ -1528,7 +1580,7 @@
     input.addEventListener("change", syncControlUI);
   });
 
-  // Tabs & Mobile Controls Drawer
+  // tab switching and mobile controls drawer
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => setView(btn.dataset.view));
   });
@@ -1536,7 +1588,7 @@
     els.controlsPanel.classList.toggle("mobile-open");
   });
 
-  // File Input & Full-Window Drag-and-Drop
+  // file picker and full-window drag-and-drop upload
   els.fileInput.addEventListener("change", (e) => {
     if (e.target.files?.[0]) loadFile(e.target.files[0]);
     e.target.value = "";
@@ -1563,7 +1615,7 @@
     if (e.dataTransfer?.files?.[0]) loadFile(e.dataTransfer.files[0]);
   });
 
-  // Primary Actions
+  // toolbar actions (demo, enhance, sweep, export, reset, shortcut)
   els.btnDemo.addEventListener("click", () => {
     loadSourceCanvas(generateDemoCanvas(), "demo_motion_plate.png", DEMO_PRESET, "motion_plate");
     showToast("Loaded synthetic motion-blurred demo plate.");
@@ -1600,6 +1652,6 @@
     }
   });
 
-  // Boot with synthetic demo plate & Motion Plate preset
+  // start with the synthetic demo plate so the workspace isn't empty on load
   loadSourceCanvas(generateDemoCanvas(), "demo_motion_plate.png", DEMO_PRESET, "motion_plate");
 })();
